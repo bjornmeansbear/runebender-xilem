@@ -736,38 +736,51 @@ impl EditorWidget {
     }
 
     /// Handle scroll wheel zoom
-    pub(super) fn handle_scroll_zoom(&mut self, ctx: &mut EventCtx<'_>, delta: &ScrollDelta) {
-        // Extract the Y component of the scroll delta
+    pub(super) fn handle_scroll_zoom(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        delta: &ScrollDelta,
+        mouse_screen: kurbo::Point,
+    ) {
         // Negative Y = scroll up = zoom in
-        // Positive Y = scroll down = zoom out
         let scroll_y = match delta {
             ScrollDelta::LineDelta(_x, y) => *y,
-            ScrollDelta::PixelDelta(pos) => (pos.y / 10.0) as f32, // Scale down pixel deltas
-            ScrollDelta::PageDelta(_x, y) => *y * 3.0,             // Page scrolls are bigger
+            ScrollDelta::PixelDelta(pos) => (pos.y / 10.0) as f32,
+            ScrollDelta::PageDelta(_x, y) => *y * 3.0,
         };
 
         if scroll_y.abs() < 0.001 {
-            return; // Ignore very small scrolls
+            return;
         }
 
-        // Calculate zoom factor: negative scroll_y means zoom in
-        let zoom_factor = if scroll_y < 0.0 {
-            1.1 // Zoom in
-        } else {
-            1.0 / 1.1 // Zoom out
-        };
-
-        // Apply zoom with limits
-        let new_zoom = (self.session.viewport.zoom * zoom_factor)
+        let zoom_factor = if scroll_y < 0.0 { 1.1 } else { 1.0 / 1.1 };
+        let old_zoom = self.session.viewport.zoom;
+        let new_zoom = (old_zoom * zoom_factor)
             .clamp(settings::editor::MIN_ZOOM, settings::editor::MAX_ZOOM);
 
+        // Zoom-to-cursor: adjust the pan offset so the design point
+        // under the mouse stays fixed on screen.
+        //
+        // The viewport maps design → screen as:
+        //   screen_x = design_x * zoom + offset_x
+        //   screen_y = -design_y * zoom + offset_y   (Y is flipped)
+        //
+        // Solving for offset that keeps mouse_screen over the same
+        // design point before and after the zoom:
+        //   new_offset = mouse + (old_offset - mouse) * (new_zoom / old_zoom)
+        let factor = new_zoom / old_zoom;
+        let old_offset = self.session.viewport.offset;
+        self.session.viewport.offset = kurbo::Vec2::new(
+            mouse_screen.x + (old_offset.x - mouse_screen.x) * factor,
+            mouse_screen.y + (old_offset.y - mouse_screen.y) * factor,
+        );
         self.session.viewport.zoom = new_zoom;
+
         tracing::debug!(
             "Scroll zoom: scroll_y={:.2}, new zoom={:.2}",
             scroll_y,
             new_zoom
         );
-
         ctx.request_render();
     }
 

@@ -462,8 +462,9 @@ impl Widget for EditorWidget {
                 self.handle_pointer_cancel(ctx);
             }
 
-            PointerEvent::Scroll(PointerScrollEvent { delta, .. }) => {
-                self.handle_scroll_zoom(ctx, delta);
+            PointerEvent::Scroll(PointerScrollEvent { delta, state, .. }) => {
+                let mouse_pos = ctx.local_position(state.position);
+                self.handle_scroll_zoom(ctx, delta, mouse_pos);
             }
 
             _ => {
