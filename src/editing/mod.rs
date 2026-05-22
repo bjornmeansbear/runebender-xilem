@@ -16,6 +16,7 @@ pub mod hit_test;
 pub mod mouse;
 pub mod session;
 pub mod quiver;
+pub mod svg_clipboard;
 pub mod tracing;
 pub mod viewport;
 

@@ -165,6 +165,14 @@ impl Widget for GridScrollWidget {
         _props: &mut PropertiesMut<'_>,
         event: &TextEvent,
     ) {
+        // masonry_winit intercepts Cmd+V and delivers ClipboardPaste
+        // instead of a raw keyboard event — handle it here.
+        if let TextEvent::ClipboardPaste(_) = event {
+            ctx.submit_action::<GridScrollAction>(GridScrollAction::Paste);
+            ctx.set_handled();
+            return;
+        }
+
         let TextEvent::Keyboard(key_event) = event else {
             return;
         };

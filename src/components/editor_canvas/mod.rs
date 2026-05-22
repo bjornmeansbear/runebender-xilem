@@ -312,11 +312,21 @@ impl Widget for EditorWidget {
 
     fn update(
         &mut self,
-        _ctx: &mut UpdateCtx<'_>,
+        ctx: &mut UpdateCtx<'_>,
         _props: &mut PropertiesMut<'_>,
-        _event: &Update,
+        event: &Update,
     ) {
-        // TODO: Handle updates to the session
+        match event {
+            Update::WidgetAdded => {
+                // Register this widget as the paste focus target so Cmd+V
+                // works even before the user clicks on the canvas.
+                masonry_winit::set_paste_focus_target(ctx.widget_id());
+            }
+            Update::StashedChanged(true) => {
+                masonry_winit::clear_paste_focus_target();
+            }
+            _ => {}
+        }
     }
 
     fn layout(
@@ -469,6 +479,77 @@ impl Widget for EditorWidget {
         event: &TextEvent,
     ) {
         use masonry::core::keyboard::{Key, KeyState};
+
+        // masonry_winit intercepts Cmd+V and sends ClipboardPaste instead
+        // of a raw keyboard event. Handle it here so SVG paste works.
+        if let TextEvent::ClipboardPaste(text) = event {
+            tracing::info!(
+                "[EditorWidget] ClipboardPaste received, {} bytes, \
+                 focused={}, point_clipboard={}",
+                text.len(),
+                ctx.is_focus_target(),
+                self.point_clipboard.as_ref().map_or(0, |c| c.len()),
+            );
+
+            let cap_height = self.session.cap_height
+                .unwrap_or(self.session.ascender);
+
+            // 1. If text looks like SVG, try to parse it directly.
+            let trimmed = text.trim_start();
+            if trimmed.starts_with('<') {
+                if let Some(svg_paths) =
+                    crate::editing::svg_clipboard::svg_text_to_paths(trimmed, cap_height)
+                {
+                    tracing::info!(
+                        "[EditorWidget] Paste: {} path(s) from SVG text",
+                        svg_paths.len()
+                    );
+                    self.finish_paste(ctx, svg_paths);
+                    return;
+                }
+                tracing::warn!("[EditorWidget] Paste: SVG text parse failed");
+            }
+
+            // 2. copypasta gave us nothing — try arboard which can read
+            //    more pasteboard types (e.g. Inkscape's SVG mime type).
+            if text.is_empty() {
+                if let Some(svg_paths) =
+                    crate::editing::svg_clipboard::paste_svg_from_clipboard(cap_height)
+                {
+                    tracing::info!(
+                        "[EditorWidget] Paste: {} path(s) from arboard SVG",
+                        svg_paths.len()
+                    );
+                    self.finish_paste(ctx, svg_paths);
+                    return;
+                }
+            }
+
+            // 3. Internal per-widget clipboard (same glyph session).
+            if let Some(clipboard) = self.point_clipboard.clone() {
+                tracing::info!(
+                    "[EditorWidget] Paste: {} path(s) from widget clipboard",
+                    clipboard.len()
+                );
+                self.finish_paste(ctx, clipboard);
+                return;
+            }
+
+            // 4. Global clipboard — survives navigation between glyphs.
+            if let Some(clipboard) =
+                crate::editing::svg_clipboard::get_global_clipboard()
+            {
+                tracing::info!(
+                    "[EditorWidget] Paste: {} path(s) from global clipboard",
+                    clipboard.len()
+                );
+                self.finish_paste(ctx, clipboard);
+                return;
+            }
+
+            tracing::info!("[EditorWidget] Paste: nothing to paste");
+            return;
+        }
 
         if let TextEvent::Keyboard(key_event) = event {
             tracing::debug!(

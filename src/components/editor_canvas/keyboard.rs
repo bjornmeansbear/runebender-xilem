@@ -530,6 +530,7 @@ impl EditorWidget {
         }
 
         if !copied.is_empty() {
+            crate::editing::svg_clipboard::set_global_clipboard(copied.clone());
             self.point_clipboard = Some(copied);
         }
 
@@ -543,13 +544,26 @@ impl EditorWidget {
         cmd: bool,
         key: &masonry::core::keyboard::Key,
     ) -> bool {
-        use crate::model::EntityId;
-        use crate::path::{CubicPath, HyperPath, PathPoint, PathPoints, QuadraticPath};
         use masonry::core::keyboard::Key;
-        use std::sync::Arc;
 
         if !cmd || !matches!(key, Key::Character(c) if c == "v") {
             return false;
+        }
+
+        // Try SVG from system clipboard first (e.g. copied from
+        // Inkscape). Falls back to internal point clipboard.
+        let cap_height = self.session.cap_height
+            .unwrap_or(self.session.ascender);
+        if let Some(svg_paths) =
+            crate::editing::svg_clipboard::paste_svg_from_clipboard(
+                cap_height,
+            )
+        {
+            tracing::info!(
+                "Paste: got {} path(s) from SVG clipboard",
+                svg_paths.len()
+            );
+            return self.finish_paste(ctx, svg_paths);
         }
 
         tracing::info!(
@@ -562,14 +576,25 @@ impl EditorWidget {
             None => return false,
         };
 
-        // Clone each path with fresh EntityIds.
-        // No offset — paste at original coordinates (useful for
-        // copying contours between sorts at the same position).
-        // Open paths are closed with a line segment.
+        self.finish_paste(ctx, clipboard)
+    }
+
+    /// Append `paths` to the session, select all their points,
+    /// and trigger a redraw. Used by both SVG paste and internal
+    /// point-clipboard paste.
+    pub(super) fn finish_paste(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        paths: Vec<crate::path::Path>,
+    ) -> bool {
+        use crate::model::EntityId;
+        use crate::path::{CubicPath, HyperPath, PathPoint, PathPoints, QuadraticPath};
+        use std::sync::Arc;
+
         let mut new_paths: Vec<crate::path::Path> = Vec::new();
         let mut new_selection = crate::editing::Selection::new();
 
-        for path in &clipboard {
+        for path in &paths {
             match path {
                 crate::path::Path::Cubic(cubic) => {
                     let new_points: Vec<PathPoint> = cubic
@@ -578,18 +603,12 @@ impl EditorWidget {
                         .map(|pt| {
                             let id = EntityId::next();
                             new_selection.insert(id);
-                            PathPoint {
-                                id,
-                                point: pt.point,
-                                typ: pt.typ,
-                            }
+                            PathPoint { id, point: pt.point, typ: pt.typ }
                         })
                         .collect();
-                    // Close open paths with a line segment
-                    new_paths.push(crate::path::Path::Cubic(CubicPath::new(
-                        PathPoints::from_vec(new_points),
-                        true,
-                    )));
+                    new_paths.push(crate::path::Path::Cubic(
+                        CubicPath::new(PathPoints::from_vec(new_points), cubic.closed),
+                    ));
                 }
                 crate::path::Path::Quadratic(quad) => {
                     let new_points: Vec<PathPoint> = quad
@@ -598,17 +617,12 @@ impl EditorWidget {
                         .map(|pt| {
                             let id = EntityId::next();
                             new_selection.insert(id);
-                            PathPoint {
-                                id,
-                                point: pt.point,
-                                typ: pt.typ,
-                            }
+                            PathPoint { id, point: pt.point, typ: pt.typ }
                         })
                         .collect();
-                    new_paths.push(crate::path::Path::Quadratic(QuadraticPath::new(
-                        PathPoints::from_vec(new_points),
-                        true,
-                    )));
+                    new_paths.push(crate::path::Path::Quadratic(
+                        QuadraticPath::new(PathPoints::from_vec(new_points), quad.closed),
+                    ));
                 }
                 crate::path::Path::Hyper(hyper) => {
                     let new_points: Vec<PathPoint> = hyper
@@ -617,26 +631,25 @@ impl EditorWidget {
                         .map(|pt| {
                             let id = EntityId::next();
                             new_selection.insert(id);
-                            PathPoint {
-                                id,
-                                point: pt.point,
-                                typ: pt.typ,
-                            }
+                            PathPoint { id, point: pt.point, typ: pt.typ }
                         })
                         .collect();
-                    let mut new_hyper =
-                        HyperPath::from_points(PathPoints::from_vec(new_points), true);
+                    let mut new_hyper = HyperPath::from_points(
+                        PathPoints::from_vec(new_points),
+                        hyper.closed,
+                    );
                     new_hyper.after_change();
                     new_paths.push(crate::path::Path::Hyper(new_hyper));
                 }
             }
         }
 
-        // Append pasted paths to session
+        if new_paths.is_empty() {
+            return false;
+        }
+
         let paths_vec = Arc::make_mut(&mut self.session.paths);
         paths_vec.extend(new_paths);
-
-        // Select the pasted points
         self.session.selection = new_selection;
 
         self.record_edit(EditType::Normal);

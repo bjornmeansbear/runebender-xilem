@@ -16,6 +16,7 @@ path = "src/main.rs"
 # UI
 xilem = "0.4"
 masonry = "0.4"
+masonry_winit = "0.4"
 winit = "0.30"
 
 # Shared editing+model types — also consumed by runebender-comfy
@@ -65,5 +66,10 @@ notify = "8"
 
 # File dialogs
 rfd = "0.15"
+arboard = "3.6.1"
+roxmltree = "0.21.1"
 
 [dev-dependencies]
+
+[patch.crates-io]
+masonry_winit = { path = "vendor/masonry_winit" }
