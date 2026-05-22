@@ -71,5 +71,12 @@ roxmltree = "0.21.1"
 
 [dev-dependencies]
 
+# macOS-native pasteboard access for reading SVG from Inkscape
+# (public.svg-image UTI — not exposed by arboard's public API)
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.5"
+objc2-app-kit = { version = "0.2", features = ["NSPasteboard", "NSPasteboardItem"] }
+objc2-foundation = "0.2"
+
 [patch.crates-io]
 masonry_winit = { path = "vendor/masonry_winit" }

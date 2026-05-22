@@ -78,54 +78,160 @@ pub fn svg_text_to_paths(svg_text: &str, cap_height: f64) -> Option<Vec<Path>> {
     Some(apply_y_flip(paths, cap_height))
 }
 
+/// Try every available clipboard strategy to find SVG and convert it
+/// to editable paths. Tries (in order):
+/// 1. macOS `public.svg-image` / `image/svg+xml` UTI (native pasteboard)
+/// 2. arboard HTML pasteboard (Inkscape may embed SVG here)
+/// 3. arboard plain-text pasteboard (NSPasteboardTypeString)
 pub fn paste_svg_from_clipboard(cap_height: f64) -> Option<Vec<Path>> {
     let svg_text = read_clipboard_svg()?;
     tracing::info!(
         "[svg_clipboard] Found SVG on clipboard ({} bytes)",
         svg_text.len()
     );
-
     let bez_paths = parse_svg_paths(&svg_text)?;
     tracing::info!(
         "[svg_clipboard] Parsed {} path(s) from SVG",
         bez_paths.len()
     );
-
-    let paths = bez_paths
-        .into_iter()
-        .map(|bp| bez_to_path(bp))
-        .collect();
-
+    let paths = bez_paths.into_iter().map(bez_to_path).collect();
     Some(apply_y_flip(paths, cap_height))
 }
 
 // ============================================================================
-// Clipboard reading
+// Clipboard reading — multi-strategy
 // ============================================================================
 
-/// Read text from the system clipboard and return it if it looks
-/// like SVG (starts with `<`).
+/// Try every clipboard strategy in priority order and return the first
+/// string that looks like SVG (starts with `<` after trimming).
 fn read_clipboard_svg() -> Option<String> {
-    let mut clipboard = arboard::Clipboard::new()
-        .map_err(|e| tracing::warn!("[svg_clipboard] Clipboard init failed: {e}"))
-        .ok()?;
+    // Strategy 1 (macOS only): native pasteboard UTI types that
+    // Inkscape uses but arboard doesn't expose.
+    #[cfg(target_os = "macos")]
+    if let Some(text) = read_svg_from_macos_pasteboard() {
+        return Some(text);
+    }
 
-    let text = clipboard
-        .get_text()
-        .map_err(|e| tracing::debug!("[svg_clipboard] No text on clipboard: {e}"))
-        .ok()?;
+    let mut clipboard = match arboard::Clipboard::new() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("[svg_clipboard] Clipboard init failed: {e}");
+            return None;
+        }
+    };
 
-    let trimmed = text.trim_start();
-    if trimmed.starts_with('<') {
-        Some(text)
+    // Strategy 2: HTML pasteboard — Inkscape may embed SVG in HTML.
+    if let Ok(html) = clipboard.get().html() {
+        let trimmed = html.trim_start();
+        if trimmed.starts_with('<') && html.contains("<svg") {
+            tracing::info!(
+                "[svg_clipboard] Got SVG-containing HTML ({} bytes)",
+                html.len()
+            );
+            // Extract the <svg ...>...</svg> fragment from the HTML wrapper.
+            if let Some(svg) = extract_svg_from_html(&html) {
+                return Some(svg);
+            }
+        }
+    }
+
+    // Strategy 3: plain-text pasteboard (NSPasteboardTypeString).
+    match clipboard.get_text() {
+        Ok(text) => {
+            let trimmed = text.trim_start();
+            if trimmed.starts_with('<') {
+                tracing::info!(
+                    "[svg_clipboard] Got SVG as plain text ({} bytes)",
+                    text.len()
+                );
+                Some(text)
+            } else {
+                tracing::debug!(
+                    "[svg_clipboard] Plain-text clipboard doesn't look \
+                     like SVG (starts with {:?})",
+                    trimmed.get(..20).unwrap_or(trimmed)
+                );
+                None
+            }
+        }
+        Err(e) => {
+            tracing::debug!("[svg_clipboard] No text on clipboard: {e}");
+            None
+        }
+    }
+}
+
+/// Pull the first `<svg …>…</svg>` block out of an HTML string.
+fn extract_svg_from_html(html: &str) -> Option<String> {
+    let start = html.find("<svg")?;
+    let end = html.rfind("</svg>").map(|i| i + 6)?;
+    if end > start {
+        Some(html[start..end].to_owned())
     } else {
-        tracing::debug!(
-            "[svg_clipboard] Clipboard text doesn't look like SVG \
-             (starts with {:?})",
-            trimmed.get(..10).unwrap_or(trimmed)
-        );
         None
     }
+}
+
+// ============================================================================
+// macOS-native pasteboard reader
+// ============================================================================
+
+/// Read SVG from macOS `public.svg-image` (or related UTI types) via
+/// the native `NSPasteboard` API. arboard only exposes
+/// `NSPasteboardTypeString` and `NSPasteboardTypeHTML`; Inkscape on
+/// macOS stores SVG under the `public.svg-image` UTI which would
+/// otherwise be unreadable.
+///
+/// Also logs all pasteboard types present so diagnostic runs with
+/// `RUST_LOG=info` reveal exactly what Inkscape puts on the clipboard.
+#[cfg(target_os = "macos")]
+fn read_svg_from_macos_pasteboard() -> Option<String> {
+    use objc2::rc::autoreleasepool;
+    use objc2_app_kit::NSPasteboard;
+    use objc2_foundation::NSString;
+
+    autoreleasepool(|_| {
+        let pasteboard = unsafe { NSPasteboard::generalPasteboard() };
+
+        // Log every type present — invaluable for one-time diagnosis.
+        if let Some(types) = unsafe { pasteboard.types() } {
+            let names: Vec<String> =
+                types.iter().map(|t| t.to_string()).collect();
+            tracing::info!(
+                "[svg_clipboard] macOS pasteboard types: {:?}",
+                names
+            );
+        }
+
+        // Try these UTI/MIME strings in the order Inkscape is likely
+        // to use them.
+        let candidates = [
+            "public.svg-image",
+            "image/svg+xml",
+            "org.w3c.svg+xml",
+        ];
+
+        for type_str in &candidates {
+            let ns_type = NSString::from_str(type_str);
+            if let Some(ns_str) =
+                unsafe { pasteboard.stringForType(&ns_type) }
+            {
+                let s = ns_str.to_string();
+                let trimmed = s.trim_start();
+                if trimmed.starts_with('<') {
+                    tracing::info!(
+                        "[svg_clipboard] Got {} bytes via \
+                         macOS pasteboard type {:?}",
+                        s.len(),
+                        type_str
+                    );
+                    return Some(s);
+                }
+            }
+        }
+
+        None
+    })
 }
 
 // ============================================================================
